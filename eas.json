@@ -1,5 +1,6 @@
 {
   "build": {
+    "repository": "https://github.com/Latif-jpg/farm-v2",
     "development": {
       "developmentClient": true,
       "distribution": "internal",
