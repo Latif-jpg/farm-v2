@@ -261,7 +261,7 @@ export default function AddLotForm({ onSubmit, onCancel }: AddLotFormProps) {
                 {birdTypes.find(t => t.value === birdType)?.label}
               </Text>
               <Icon
-                name="chevron-forward"
+                name="chevron-forward-outline"
                 size={20}
                 color={colors.text}
               />

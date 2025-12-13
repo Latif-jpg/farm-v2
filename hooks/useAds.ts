@@ -57,7 +57,42 @@ export const useAds = () => {
   }, []);
 
   useEffect(() => {
-    fetchAds();
+    fetchAds(); // Initial fetch
+
+    const setupSubscription = async () => {
+      try {
+        const supabase = await ensureSupabaseInitialized();
+        const channel = supabase
+          .channel('public-advertisements')
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'advertisements' },
+            () => {
+              console.log('📢 Ads data changed, refetching.');
+              fetchAds();
+            }
+          )
+          .subscribe();
+
+        return channel;
+      } catch (error) {
+        console.error('Error setting up ads subscription:', error);
+        return null;
+      }
+    };
+
+    const channelPromise = setupSubscription();
+
+    // Cleanup
+    return () => {
+      channelPromise.then(channel => {
+        if (channel) {
+          ensureSupabaseInitialized().then(supabase => {
+            supabase.removeChannel(channel);
+          });
+        }
+      });
+    };
   }, [fetchAds]);
 
   return { ads, isLoading, refetchAds: fetchAds };

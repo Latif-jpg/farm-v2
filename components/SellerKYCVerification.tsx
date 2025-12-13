@@ -32,7 +32,6 @@ export default function SellerKYCVerification({ onVerificationSubmitted, onCance
 
   const checkExistingVerification = async () => {
     try {
-      const supabase = await ensureSupabaseInitialized();
       const { data: { user } } = await supabase.auth.getUser();
 
       if (!user) {

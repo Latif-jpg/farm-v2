@@ -5,59 +5,39 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { colors, commonStyles } from '../styles/commonStyles';
 import Icon from '../components/Icon';
 import { router } from 'expo-router';
-import { ensureSupabaseInitialized } from './integrations/supabase/client';
+import { ensureSupabaseInitialized } from '../config';
 import { useAuth } from '../hooks/useAuth';
-import { useSubscription } from '../contexts/SubscriptionContext';
-import Button from '../components/Button';
+import { useProfile } from '../contexts/ProfileContext'; // <-- CORRECTION DU CHEMIN D'IMPORTATION
+import Button from '../components/Button'; // Assurez-vous que ce chemin est correct
 import { smartAlertSystem } from '../src/intelligence/core/SmartAlertSystem'; // Importer le singleton
 import { useDataCollector } from '../src/hooks/useDataCollector';
 
 export default function ProfileScreen() {
   const { user } = useAuth();
-  const { subscription, loading: subscriptionLoading } = useSubscription();
-  const [profile, setProfile] = useState<{
-    full_name: string | null;
-    farm_name: string | null;
-    phone: string | null;
-    location: string | null;
-    role: string | null;
-  } | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [avicoins, setAvicoins] = useState(0);
+  // Utiliser le contexte pour obtenir le profil et l'état de chargement.
+  // Ces données se mettront à jour automatiquement.
+  const { profile, loading: profileLoading } = useProfile();
   const [isEditing, setIsEditing] = useState(false);
+  const [editingFullName, setEditingFullName] = useState(''); // Garder les états locaux pour l'édition
+  const [editingPhone, setEditingPhone] = useState('');
+  const [editingLocation, setEditingLocation] = useState('');
   const [editingFarmName, setEditingFarmName] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const { trackAction } = useDataCollector();
+  const [pendingPaymentsCount, setPendingPaymentsCount] = useState(0);
+  const [pendingKYCCount, setPendingKYCCount] = useState(0);
+  const [avicoins, setAvicoins] = useState(0); // État local pour les avicoins
 
   useEffect(() => {
-    if (user) {
-      loadProfile();
-      loadAvicoins();
+    if (profile?.role === 'admin') {
+      fetchPendingPaymentsCount();
+      fetchPendingKYCCount();
     }
+  }, [profile]);
+
+  useEffect(() => {
+    loadAvicoins();
   }, [user]);
-
-  const loadProfile = async () => {
-    if (!user) return;
-    try {
-      setLoading(true);
-      const supabase = await ensureSupabaseInitialized();
-      const { data, error } = await supabase
-        .from('profiles') // Correction: 'profiles' au lieu de 'profile'
-        .select('full_name, farm_name, phone, location, role')
-        .eq('user_id', user.id)
-        .maybeSingle();
-
-      if (error) {
-        console.error('Error loading profile:', error);
-      } else {
-        setProfile(data);
-      }
-    } catch (error) {
-      console.error('Error loading profile:', error);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const loadAvicoins = async () => {
     if (!user) return;
@@ -65,17 +45,47 @@ export default function ProfileScreen() {
       const supabase = await ensureSupabaseInitialized();
       const { data, error } = await supabase
         .from('user_avicoins')
-        .select('balance')
+        .select('balance') // La colonne s'appelle 'balance'
         .eq('user_id', user.id)
         .maybeSingle();
 
       if (error && error.code !== 'PGRST116') {
         console.error('Error loading avicoins:', error);
       } else {
-        setAvicoins(data?.balance || 0);
+        setAvicoins(data?.balance ?? 0); // Utiliser ?? pour gérer le cas où la balance est 0
       }
     } catch (error) {
       console.error('Error loading avicoins:', error);
+    }
+  };
+
+  const fetchPendingPaymentsCount = async () => {
+    try {
+      const supabase = await ensureSupabaseInitialized();
+      const { data, error } = await supabase.rpc('get_pending_payment_proofs_count');
+
+      if (error) {
+        console.warn('Could not fetch pending payments count:', error.message);
+        return;
+      }
+      setPendingPaymentsCount(data || 0);
+    } catch (error) {
+      console.warn('Error in fetchPendingPaymentsCount:', error);
+    }
+  };
+
+  const fetchPendingKYCCount = async () => {
+    try {
+      const supabase = await ensureSupabaseInitialized();
+      const { data, error } = await supabase.rpc('get_pending_kyc_count');
+
+      if (error) {
+        console.warn('Could not fetch pending KYC count:', error.message);
+        return;
+      }
+      setPendingKYCCount(data || 0);
+    } catch (error) {
+      console.warn('Error in fetchPendingKYCCount:', error);
     }
   };
 
@@ -95,6 +105,11 @@ export default function ProfileScreen() {
               // dataCollector.clearCache(); // Si le dataCollector a aussi un cache
 
               const supabase = await ensureSupabaseInitialized();
+              // Forcer la suppression de la session locale pour éviter les erreurs de "refresh token"
+              const { error: signOutError } = await supabase.auth.signOut({ scope: 'local' });
+              if (signOutError) {
+                console.error('Error clearing local session:', signOutError);
+              }
               await supabase.auth.signOut();
 
               // Réinitialiser l'onboarding pour permettre de le revoir
@@ -135,43 +150,83 @@ export default function ProfileScreen() {
     );
   };
 
-  const handleSaveFarmName = async (newFarmName: string) => {
+  // --- MODIFICATION : Fonction de sauvegarde généralisée pour tous les champs éditables ---
+  const handleSaveProfile = async () => {
     if (!user) return;
-    if (!newFarmName.trim()) {
+    if (!editingFarmName.trim()) {
       Alert.alert('Erreur', 'Le nom de la ferme ne peut pas être vide.');
       return;
     }
+    if (!editingFullName.trim()) { // Ajout de la validation pour le nom complet
+      Alert.alert('Erreur', 'Le nom complet ne peut pas être vide.');
+      return;
+    }
+    if (!editingPhone.trim()) { // Ajout de la validation pour le téléphone
+      Alert.alert('Erreur', 'Le numéro de téléphone ne peut pas être vide.');
+      return;
+    }
+
+    // Créer l'objet de mise à jour avec toutes les nouvelles valeurs
+    const updateData = {
+      full_name: editingFullName.trim(),
+      phone: editingPhone.trim(),
+      location: editingLocation.trim(),
+      farm_name: editingFarmName.trim(),
+      updated_at: new Date().toISOString(),
+    };
 
     setIsSaving(true);
     try {
       const supabase = await ensureSupabaseInitialized();
-      const { error } = await supabase
-        .from('profiles')
-        .update({ farm_name: newFarmName.trim(), updated_at: new Date().toISOString() })
-        .eq('user_id', user.id);
 
-      if (error) {
-        throw error;
+      // Vérifier si le profil existe déjà pour cet utilisateur
+      const { data: existingProfile, error: fetchError } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('user_id', user.id)
+        .maybeSingle();
+
+      if (fetchError) {
+        throw fetchError; // Gérer l'erreur de récupération du profil
       }
 
-      // Mettre à jour l'état local
-      setProfile(prev => prev ? { ...prev, farm_name: newFarmName.trim() } : null);
-      setIsEditing(false);
-      Alert.alert('Succès', 'Le nom de votre ferme a été mis à jour.');
+      let operationError;
+      if (!existingProfile) {
+        // Si le profil n'existe pas, le créer
+        console.log('📝 Aucun profil trouvé pour l\'utilisateur, création d\'un nouveau profil...');
+        const { error } = await supabase
+          .from('profiles')
+          .insert({ user_id: user.id, ...updateData, created_at: new Date().toISOString(), role: 'user' }); // Assurer le rôle par défaut
+        operationError = error;
+      } else {
+        // Si le profil existe, le mettre à jour
+        console.log('📝 Profil trouvé, mise à jour du profil complet...');
+        const { error } = await supabase
+          .from('profiles')
+          .update(updateData) // Utiliser l'objet updateData complet
+          .eq('user_id', user.id);
+        operationError = error;
+      }
+ 
+      if (operationError) {
+        throw operationError;
+      }
 
-      // Recharger le profil pour être sûr
-      await loadProfile();
+      // Le ProfileContext gère la mise à jour du profil après la modification en base de données.
+      setIsEditing(false); // Quitter le mode édition
+      Alert.alert('Succès', 'Votre profil a été mis à jour.');
+      // Plus besoin de recharger manuellement, le contexte s'en charge !
 
     } catch (error: any) {
-      console.error('Error saving farm name:', error);
-      Alert.alert('Échec', `Impossible de sauvegarder le nom de la ferme: ${error.message}`);
+      console.error('Error saving profile:', error);
+      Alert.alert('Échec', `Impossible de sauvegarder le profil: ${error.message}`);
     } finally {
       setIsSaving(false);
     }
   };
 
 
-  if (loading || subscriptionLoading) {
+  if (profileLoading) {
     return (
       <SafeAreaView style={commonStyles.container}>
         <View style={styles.loadingContainer}>
@@ -189,7 +244,23 @@ export default function ProfileScreen() {
           <Icon name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Profil</Text>
-        <View style={{ width: 40 }} />
+        {/* --- MODIFICATION : Le bouton de l'en-tête gère "Modifier" et "Annuler" --- */}
+        {isEditing ? (
+          <TouchableOpacity onPress={() => setIsEditing(false)}>
+            <Text style={[styles.editButtonText, { color: colors.error }]}>Annuler</Text>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity onPress={() => {
+            setIsEditing(true);
+            // Initialiser les champs d'édition avec les valeurs actuelles
+            setEditingFullName(profile?.full_name || '');
+            setEditingPhone(profile?.phone || '');
+            setEditingLocation(profile?.location || '');
+            setEditingFarmName(profile?.farm_name || '');
+          }}>
+            <Text style={styles.editButtonText}>Modifier</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <ScrollView style={styles.scrollView} showsVerticalScrollIndicator={false}>
@@ -202,7 +273,16 @@ export default function ProfileScreen() {
               <Icon name="person" size={20} color={colors.primary} />
               <View style={styles.infoContent}>
                 <Text style={styles.infoLabel}>Nom complet</Text>
-                <Text style={styles.infoValue}>{profile?.full_name || 'Non défini'}</Text>
+                {isEditing ? (
+                  <TextInput
+                    style={styles.editableInfoValue}
+                    value={editingFullName}
+                    onChangeText={setEditingFullName}
+                    placeholder="Votre nom complet"
+                  />
+                ) : (
+                  <Text style={styles.infoValue}>{profile?.full_name || 'Non défini'}</Text>
+                )}
               </View>
             </View>
 
@@ -210,7 +290,17 @@ export default function ProfileScreen() {
               <Icon name="call" size={20} color={colors.primary} />
               <View style={styles.infoContent}>
                 <Text style={styles.infoLabel}>Téléphone</Text>
-                <Text style={styles.infoValue}>{profile?.phone || 'Non défini'}</Text>
+                {isEditing ? (
+                  <TextInput
+                    style={styles.editableInfoValue}
+                    value={editingPhone}
+                    onChangeText={setEditingPhone}
+                    placeholder="Votre numéro de téléphone"
+                    keyboardType="phone-pad"
+                  />
+                ) : (
+                  <Text style={styles.infoValue}>{profile?.phone || 'Non défini'}</Text>
+                )}
               </View>
             </View>
 
@@ -218,7 +308,16 @@ export default function ProfileScreen() {
               <Icon name="location" size={20} color={colors.primary} />
               <View style={styles.infoContent}>
                 <Text style={styles.infoLabel}>Localisation</Text>
-                <Text style={styles.infoValue}>{profile?.location || 'Non définie'}</Text>
+                {isEditing ? (
+                  <TextInput
+                    style={styles.editableInfoValue}
+                    value={editingLocation}
+                    onChangeText={setEditingLocation}
+                    placeholder="Votre localisation"
+                  />
+                ) : (
+                  <Text style={styles.infoValue}>{profile?.location || 'Non définie'}</Text>
+                )}
               </View>
             </View>
           </View>
@@ -239,20 +338,9 @@ export default function ProfileScreen() {
                     value={editingFarmName}
                     onChangeText={setEditingFarmName}
                     placeholder="Nom de votre ferme"
-                    autoFocus
-                    onSubmitEditing={() => handleSaveFarmName(editingFarmName)}
                   />
                 ) : (
                   <Text style={styles.infoValue}>{profile?.farm_name || 'Non défini'}</Text>
-                )}
-              </View>
-              <View>
-                {isEditing ? (
-                  <Button text={isSaving ? "..." : "OK"} onPress={() => handleSaveFarmName(editingFarmName)} style={styles.saveButton} textStyle={styles.saveButtonText} />
-                ) : (
-                  <TouchableOpacity onPress={() => { setIsEditing(true); setEditingFarmName(profile?.farm_name || ''); }}>
-                    <Text style={styles.editButtonText}>Modifier</Text>
-                  </TouchableOpacity>
                 )}
               </View>
             </View>
@@ -265,6 +353,17 @@ export default function ProfileScreen() {
               </View>
             </View>
           </View>
+
+          {/* --- NOUVEAU : Bouton de sauvegarde visible uniquement en mode édition --- */}
+          {isEditing && (
+            <View style={styles.saveButtonContainer}>
+              <Button
+                title={isSaving ? "Enregistrement..." : "Enregistrer les modifications"}
+                onPress={handleSaveProfile}
+                disabled={isSaving}
+              />
+            </View>
+          )}
         </View>
 
         {/* Section Abonnement */}
@@ -275,15 +374,15 @@ export default function ProfileScreen() {
             <View style={styles.infoRow}>
               <Icon name="star" size={20} color={colors.primary} />
               <View style={styles.infoContent}>
-                <Text style={styles.infoLabel}>Plan actuel</Text>
-                <Text style={styles.infoValue}>{subscription?.plan?.name || 'Freemium'}</Text>
+                <Text style={styles.infoLabel}>Statut de l'abonnement</Text>
+                <Text style={styles.infoValue}>{profile?.subscription_status === 'active' ? 'Pro' : 'Freemium'}</Text>
               </View>
             </View>
 
             <View style={styles.infoRow}>
               <Icon name="cash" size={20} color={colors.warning} />
               <View style={styles.infoContent}>
-                <Text style={styles.infoLabel}>Avicoins</Text>
+                <Text style={styles.infoLabel}>Solde Avicoins</Text>
                 <Text style={[styles.infoValue, { color: colors.warning }]}>{avicoins} Avicoins</Text>
               </View>
             </View>
@@ -306,9 +405,26 @@ export default function ProfileScreen() {
                 <Text style={styles.adminButtonText}>Valider les Livreurs</Text>
               </TouchableOpacity>
 
-              <TouchableOpacity style={styles.adminButton} onPress={() => router.push('/admin-kyc')}>
-                <Icon name="document" size={24} color={colors.white} />
-                <Text style={styles.adminButtonText}>Gestion KYC</Text>
+              <TouchableOpacity style={styles.adminButtonWrapper} onPress={() => router.push('/admin-kyc')}>
+                <View style={styles.adminButton}>
+                  <Icon name="document" size={24} color={colors.white} />
+                  <Text style={styles.adminButtonText}>Gestion KYC</Text>
+                </View>
+                {pendingKYCCount > 0 && (
+                  <View style={styles.badge}><Text style={styles.badgeText}>{pendingKYCCount}</Text></View>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.adminButtonWrapper} onPress={() => router.push('/admin-payment-validation')}>
+                <View style={styles.adminButton}>
+                  <Icon name="cash" size={24} color={colors.white} />
+                  <Text style={styles.adminButtonText}>Valider les Paiements</Text>
+                </View>
+                {pendingPaymentsCount > 0 && (
+                  <View style={styles.badge}>
+                    <Text style={styles.badgeText}>{pendingPaymentsCount}</Text>
+                  </View>
+                )}
               </TouchableOpacity>
             </View>
           </View>
@@ -325,20 +441,20 @@ export default function ProfileScreen() {
           }}>
             <Icon name="settings" size={20} color={colors.primary} />
             <Text style={styles.actionButtonText}>Paramètres</Text>
-            <Icon name="chevron-right" size={20} color={colors.textSecondary} />
+            <Icon name="chevron-forward-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
 
           <TouchableOpacity style={styles.actionButton} onPress={() => {
             // TRACKER L'ACCÈS À LA GESTION D'ABONNEMENT
             trackAction('subscription_management_accessed', {
-              current_plan: subscription?.plan?.name || 'Freemium',
+              current_plan: profile?.subscription_status || 'freemium',
               from_screen: 'profile'
             });
             router.push('/subscription-plans');
           }}>
             <Icon name="card" size={20} color={colors.primary} />
             <Text style={styles.actionButtonText}>Gérer l'abonnement</Text>
-            <Icon name="chevron-right" size={20} color={colors.textSecondary} />
+            <Icon name="chevron-forward-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
 
           <TouchableOpacity style={styles.actionButton} onPress={() => {
@@ -350,14 +466,14 @@ export default function ProfileScreen() {
           }}>
             <Icon name="help-circle" size={20} color={colors.primary} />
             <Text style={styles.actionButtonText}>Aide & Support</Text>
-            <Icon name="chevron-right" size={20} color={colors.textSecondary} />
+            <Icon name="chevron-forward-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
 
           {/* --- NOUVEAU BOUTON --- */}
           <TouchableOpacity style={[styles.actionButton, { marginTop: 16 }]} onPress={handleResetOnboarding}>
             <Icon name="refresh-circle" size={20} color={colors.warning} />
             <Text style={styles.actionButtonText}>Réinitialiser l'accueil</Text>
-            <Icon name="chevron-right" size={20} color={colors.textSecondary} />
+            <Icon name="chevron-forward-outline" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
 
 
@@ -466,6 +582,9 @@ const styles = StyleSheet.create({
   adminCard: {
     gap: 12,
   },
+  adminButtonWrapper: {
+    position: 'relative',
+  },
   adminButton: {
     backgroundColor: colors.primary,
     borderRadius: 12,
@@ -479,6 +598,24 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     marginLeft: 8,
+  },
+  badge: {
+    position: 'absolute',
+    top: -8,
+    right: -8,
+    backgroundColor: colors.error,
+    borderRadius: 12,
+    width: 24,
+    height: 24,
+    justifyContent: 'center',
+    alignItems: 'center',
+    borderWidth: 2,
+    borderColor: colors.backgroundAlt,
+  },
+  badgeText: {
+    color: colors.white,
+    fontSize: 12,
+    fontWeight: 'bold',
   },
   actionButton: {
     flexDirection: 'row',
@@ -529,5 +666,9 @@ const styles = StyleSheet.create({
   },
   bottomPadding: {
     height: 100,
+  },
+  saveButtonContainer: {
+    marginTop: 20,
+    paddingHorizontal: 0, // Le padding est déjà géré par la section
   },
 });

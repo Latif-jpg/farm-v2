@@ -5,8 +5,9 @@ import { colors, commonStyles } from '../styles/commonStyles';
 import Icon from './Icon';
 import Button from './Button';
 import * as ImagePicker from 'expo-image-picker';
-import * as FileSystem from 'expo-file-system/legacy';
+import * as FileSystem from 'expo-file-system';
 import { supabase, ensureSupabaseInitialized } from '../config'; // Import supabase directly
+import { COUNTRIES, getRegionsForCountry, Country } from '../data/locations';
 
 interface AddProductFormProps {
   onSubmit: () => void;
@@ -30,12 +31,34 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
   const [sponsorPeriod, setSponsorPeriod] = useState<number | null>(null);
   const [isOnSale, setIsOnSale] = useState(false);
   const [discountPercentage, setDiscountPercentage] = useState('');
-  const [avicoinBalance, setAvicoinBalance] = useState(0); // New state for avicoin balance
+  const [avicoinBalance, setAvicoinBalance] = useState(0);
+
+  // Country and Region State
+  const [country, setCountry] = useState('Burkina Faso');
+  const [currency, setCurrency] = useState('CFA');
+  const [availableRegions, setAvailableRegions] = useState(getRegionsForCountry('BF'));
 
   useEffect(() => {
     loadFarmName();
-    loadAvicoinBalance(); // Load avicoin balance on mount
+    loadAvicoinBalance();
   }, []);
+
+  useEffect(() => {
+    const selectedCountry = COUNTRIES.find(c => c.name === country);
+    if (selectedCountry) {
+      setAvailableRegions(selectedCountry.regions);
+      setCurrency(selectedCountry.currency);
+      // Reset region if it doesn't belong to the new country
+      const regionExists = selectedCountry.regions.find(r => r.name === region);
+      if (!regionExists) {
+        setRegion('');
+      }
+    }
+  }, [country]);
+
+  const handleCountrySelect = (selectedCountry: Country) => {
+    setCountry(selectedCountry.name);
+  };
 
   const loadAvicoinBalance = async () => {
     try {
@@ -44,8 +67,8 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
       if (!user) return;
 
       const { data, error } = await supabase
-        .from('user_avicoins') // Changed from profiles to user_avicoins
-        .select('balance') // Changed from avicoins to balance
+        .from('user_avicoins')
+        .select('balance')
         .eq('user_id', user.id)
         .single();
 
@@ -71,7 +94,7 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
 
       const { data, error } = await supabase
         .from('profiles')
-        .select('farm_name')
+        .select('farm_name, country') // Try to load country preference too
         .eq('id', user.id)
         .single();
 
@@ -80,8 +103,15 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
         return;
       }
 
-      if (data && data.farm_name) {
-        setFarmName(data.farm_name);
+      if (data) {
+        if (data.farm_name) setFarmName(data.farm_name);
+        if (data.country) {
+          // Check if country exists in our list
+          const userCountry = COUNTRIES.find(c => c.name === data.country);
+          if (userCountry) {
+            handleCountrySelect(userCountry);
+          }
+        }
       }
     } catch (error) {
       console.error('Exception loading farm name:', error);
@@ -95,22 +125,6 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
     { id: 'medicine', name: 'Médicaments', icon: 'medical' },
     { id: 'equipment', name: 'Équipement', icon: 'construct' },
     { id: 'birds', name: 'Volailles', icon: 'leaf' },
-  ];
-
-  const regions = [
-    'Boucle du Mouhoun',
-    'Cascades',
-    'Centre',
-    'Centre-Est',
-    'Centre-Nord',
-    'Centre-Ouest',
-    'Centre-Sud',
-    'Est',
-    'Hauts-Bassins',
-    'Nord',
-    'Plateau-Central',
-    'Sahel',
-    'Sud-Ouest',
   ];
 
   const pickImage = async () => {
@@ -213,6 +227,10 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
       Alert.alert('Erreur', 'Veuillez sélectionner une région');
       return false;
     }
+    if (!country) {
+      Alert.alert('Erreur', 'Veuillez sélectionner un pays');
+      return false;
+    }
 
     if (isSponsored && !sponsorPeriod) {
       Alert.alert('Erreur', 'Veuillez sélectionner une période de sponsoring');
@@ -266,9 +284,9 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
       }
 
       console.log('✅ Verification status:', data.verification_status);
-      return { 
-        verified: data.verification_status === 'approved', 
-        status: data.verification_status 
+      return {
+        verified: data.verification_status === 'approved',
+        status: data.verification_status
       };
     } catch (error: any) {
       console.error('❌ Exception in checkSellerVerification:', error);
@@ -361,9 +379,11 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
         location: location.trim(),
         city: city.trim(),
         region: region,
+        country: country, // Added country
+        currency: currency, // Added currency
         in_stock: true,
         rating: 0,
-        
+
         // Sponsorship fields
         is_sponsored: isSponsored,
         boost_level: isSponsored && sponsorPeriod ? (sponsorPeriod === 3 ? 1 : sponsorPeriod === 7 ? 2 : 3) : 0,
@@ -389,23 +409,28 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
       // If product added successfully and sponsored, debit avicoins
       if (isSponsored && finalAvicoinCost > 0) {
         const { error: debitError } = await supabase
-          .from('user_avicoins') // Changed from profiles to user_avicoins
+          .from('user_avicoins')
           .update({ balance: avicoinBalance - finalAvicoinCost })
           .eq('user_id', user.id);
 
         if (debitError) {
           console.error('❌ Error debiting Avicoins:', debitError);
           Alert.alert('Erreur', 'Produit ajouté, mais impossible de débiter les Avicoins.');
-          // Optionally, you might want to revert product creation here or flag it for manual review
         } else {
           Alert.alert('Succès! ✅', `Produit ajouté et ${finalAvicoinCost} Avicoins débités.`);
-          loadAvicoinBalance(); // Refresh balance
+          loadAvicoinBalance();
         }
       } else {
         Alert.alert('Succès! ✅', 'Produit ajouté avec succès au marketplace');
       }
-      
-      // Call onSubmit to refresh the products list
+
+      // Automatically update profile preference for future
+      // We don't block on this
+      await supabase
+        .from('profiles')
+        .update({ country: country })
+        .eq('id', user.id);
+
       onSubmit();
     } catch (error: any) {
       console.error('❌ Error adding product:', error);
@@ -459,7 +484,7 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
         numberOfLines={4}
       />
 
-      <Text style={styles.label}>Prix (CFA) *</Text>
+      <Text style={styles.label}>Prix ({currency}) *</Text>
       <TextInput
         style={styles.input}
         value={price}
@@ -480,10 +505,10 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
             ]}
             onPress={() => setCategory(cat.id)}
           >
-            <Icon 
-              name={cat.icon as any} 
-              size={20} 
-              color={category === cat.id ? colors.white : colors.text} 
+            <Icon
+              name={cat.icon as any}
+              size={20}
+              color={category === cat.id ? colors.white : colors.text}
             />
             <Text style={[
               styles.categoryButtonText,
@@ -501,15 +526,41 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
           <Text style={styles.locationTitle}>Localisation du produit</Text>
         </View>
         <Text style={styles.locationSubtitle}>
-          Indiquez où se trouve le produit pour faciliter l&apos;achat par zone
+          Indiquez où se trouve le produit et le pays de vente
         </Text>
+
+        <Text style={styles.label}>Pays *</Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={styles.regionScroll}
+        >
+          {COUNTRIES.map((c) => (
+            <TouchableOpacity
+              key={c.id}
+              style={[
+                styles.regionButton,
+                country === c.name && styles.regionButtonSelected
+              ]}
+              onPress={() => handleCountrySelect(c)}
+            >
+              <Text style={{ marginRight: 5, fontSize: 16 }}>{c.flag}</Text>
+              <Text style={[
+                styles.regionButtonText,
+                country === c.name && styles.regionButtonTextSelected
+              ]}>
+                {c.name}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
 
         <Text style={styles.label}>Localité / Quartier *</Text>
         <TextInput
           style={styles.input}
           value={location}
           onChangeText={setLocation}
-          placeholder="Ex: Ouaga 2000, Secteur 15"
+          placeholder="Ex: Centre ville, Quartier 5"
           placeholderTextColor={colors.textSecondary}
         />
 
@@ -518,30 +569,30 @@ export default function AddProductForm({ onSubmit, onCancel }: AddProductFormPro
           style={styles.input}
           value={city}
           onChangeText={setCity}
-          placeholder="Ex: Ouagadougou, Bobo-Dioulasso"
+          placeholder="Ex: Ouagadougou, Bamako, Abidjan"
           placeholderTextColor={colors.textSecondary}
         />
 
         <Text style={styles.label}>Région *</Text>
-        <ScrollView 
-          horizontal 
+        <ScrollView
+          horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.regionScroll}
         >
-          {regions.map((reg) => (
+          {availableRegions.map((reg) => (
             <TouchableOpacity
-              key={reg}
+              key={reg.id}
               style={[
                 styles.regionButton,
-                region === reg && styles.regionButtonSelected
+                region === reg.name && styles.regionButtonSelected
               ]}
-              onPress={() => setRegion(reg)}
+              onPress={() => setRegion(reg.name)}
             >
               <Text style={[
                 styles.regionButtonText,
-                region === reg && styles.regionButtonTextSelected
+                region === reg.name && styles.regionButtonTextSelected
               ]}>
-                {reg}
+                {reg.name}
               </Text>
             </TouchableOpacity>
           ))}

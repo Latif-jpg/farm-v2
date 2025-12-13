@@ -1,5 +1,5 @@
  // src/intelligence/agents/StockOptimizerAgent.ts
-import { ensureSupabaseInitialized } from '../../../app/integrations/supabase/client';
+import { supabase } from '../../../config';
 import { smartAlertSystem } from '../core/SmartAlertSystem';
 import { dataCollector } from '../core/DataCollector';
 import { selfLearningLite } from '../core/SelfLearningEngineLite';
@@ -64,7 +64,7 @@ interface ConsumptionTracking {
   entry_type: 'automatic' | 'manual';
 }
 
-interface OptimizationSuggestion {
+export interface OptimizationSuggestion {
   type: 'order' | 'redistribute' | 'adjust_feeding' | 'change_supplier';
   title: string;
   description: string;
@@ -179,9 +179,7 @@ class StockOptimizerAgent {
       }
 
       // Récupérer tous les lots actifs
-      const supabase = await ensureSupabaseInitialized();
-      const { data: lots, error } = await supabase
-        .from('lots')
+      const { data: lots, error } = aw
         .select('*')
         .eq('user_id', farmId)
         .eq('status', 'active');
@@ -238,10 +236,8 @@ class StockOptimizerAgent {
       const consumptionByFeedType = consumption.consumption_by_feed_type;
 
       // 2. Obtenir tous les articles en stock
-      const supabase = await ensureSupabaseInitialized();
       const { data: allStocks } = await supabase
         .from('stock')
-        .select('*')
         .eq('user_id', farmId);
       
       if (!allStocks || allStocks.length === 0) {
@@ -334,8 +330,6 @@ class StockOptimizerAgent {
     entryType: 'automatic' | 'manual' = 'manual'
   ): Promise<void> {
     try {
-      const supabase = await ensureSupabaseInitialized();
-
       // 1. Obtenir consommation prévue
       const { data: lot } = await supabase
         .from('lots')
@@ -469,15 +463,11 @@ class StockOptimizerAgent {
     const suggestions: OptimizationSuggestion[] = [];
     
     try {
-      const supabase = await ensureSupabaseInitialized();
-
       // 1. Analyser historique consommation
       const { data: trackingData } = await supabase
         .from('stock_consumption_tracking')
         .select('*, lots(*), stock(*)')
-        .gte('date', new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString())
-        .order('date', { ascending: false });
-
+        .eq('user_id', farmId); // --- CORRECTION : Ajout du filtre manquant ---
       if (!trackingData || trackingData.length === 0) return suggestions;
 
       // 2. Surconsommation détectée

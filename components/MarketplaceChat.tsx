@@ -1,10 +1,11 @@
 
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, TextInput, Alert, KeyboardAvoidingView, Platform } from 'react-native';
 import { colors } from '../styles/commonStyles';
 import Icon from './Icon';
 import Button from './Button';
 import { supabase } from '../config'; // Import supabase directly
+import { useProfile } from '../contexts/ProfileContext'; // Importer le hook de profil
 
 interface Message {
   id: string;
@@ -34,10 +35,16 @@ export default function MarketplaceChat({
   const [messages, setMessages] = useState<Message[]>([]);
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [isLoading, setIsLoading] = useState(true); // État de chargement initial
   const [interlocutorName, setInterlocutorName] = useState(sellerName);
   const scrollViewRef = useRef<ScrollView>(null);
+  const [paymentChecked, setPaymentChecked] = useState(false); // <-- NOUVEL ÉTAT POUR ÉVITER LA BOUCLE
+  const { profile, refreshProfile, loading: profileLoading } = useProfile(); // Utiliser le contexte de profil
 
-  const loadMessages = useCallback(async () => {
+  // Déterminer si l'utilisateur actuel est le vendeur
+  const isCurrentUserSeller = useMemo(() => currentUserId === sellerId, [currentUserId, sellerId]);
+
+  const checkAndChargeForNewChat = useCallback(async () => {
     try { // Supabase est déjà importé depuis config
 
       const { data, error } = await supabase
@@ -50,30 +57,82 @@ export default function MarketplaceChat({
 
       if (error) throw error;
 
-      // Transform data to match our Message interface
-      const transformedMessages: Message[] = (data || []).map(msg => ({
-        id: msg.id.toString(),
-        senderId: msg.sender_id,
-        text: msg.message,
-        timestamp: msg.created_at,
-        isBlocked: msg.is_blocked || false,
-      }));
+      // Si c'est une nouvelle conversation ET que l'utilisateur n'est pas le vendeur
+      if (data.length === 0 && !isCurrentUserSeller) {
+        console.log("Nouvelle conversation, vérification du solde d'avicoins...");
 
-      setMessages(transformedMessages);
+        // 1. Vérifier le solde de l'utilisateur depuis le contexte
+        const userAvicoins = profile?.avicoins_balance ?? 0;
+        if (!profile) throw new Error("Impossible de récupérer le profil utilisateur.");
 
-      // Scroll to bottom after loading
-      setTimeout(() => {
-        scrollViewRef.current?.scrollToEnd({ animated: true });
-      }, 100);
+        // 2. Vérifier si le solde est suffisant
+        if (userAvicoins < 20) {
+          Alert.alert(
+            "Solde Insuffisant",
+            `Vous avez besoin de 20 avicoins pour contacter ce vendeur. Votre solde est de ${userAvicoins} avicoins.`,
+            [{ text: 'OK', onPress: onClose }]
+          );
+          return false; // Indique que le chat ne doit pas continuer
+        }
+
+        // 3. Déduire les avicoins
+        const { error: updateError } = await supabase
+          .from('user_avicoins')
+          .update({ balance: userAvicoins - 20 })
+          .eq('user_id', currentUserId);
+
+        if (updateError) throw new Error("Erreur lors de la déduction des avicoins.");
+
+        // Rafraîchir le profil dans le contexte pour que le solde soit à jour partout
+        await refreshProfile();
+
+        // --- AJOUT : Émettre un événement pour rafraîchir le solde dans le drawer ---
+        const { DeviceEventEmitter } = require('react-native');
+        DeviceEventEmitter.emit('refreshAvicoins');
+
+        Alert.alert(
+          "Conversation Débloquée",
+          "20 avicoins ont été déduits de votre compte pour démarrer cette conversation."
+        );
+      }
+
+      // Charger les messages existants (s'il y en a)
+      if (data.length > 0) {
+        const transformedMessages: Message[] = (data || []).map(msg => ({
+          id: msg.id.toString(),
+          senderId: msg.sender_id,
+          text: msg.message,
+          timestamp: msg.created_at,
+          isBlocked: msg.is_blocked || false,
+        }));
+        setMessages(transformedMessages);
+      }
+      return true; // Indique que le chat peut continuer
     } catch (error: any) {
-      console.error('Error loading messages:', error);
+      console.error('Erreur lors du démarrage du chat:', error);
+      Alert.alert('Erreur', error.message || "Une erreur est survenue.", [{ text: 'OK', onPress: onClose }]);
+      return false;
     }
-  }, [productId, sellerId, currentUserId]);
+  }, [productId, sellerId, currentUserId, isCurrentUserSeller, onClose, profile, refreshProfile, profileLoading]);
 
   useEffect(() => {
     // Load messages from Supabase
     console.log('Loading chat messages for product:', productId);
-    loadMessages();
+    const initializeChat = async () => {
+      // --- CORRECTION : Attendre que le profil soit chargé ET que la vérification n'ait pas déjà eu lieu ---
+      if (profileLoading || !profile || paymentChecked) return;
+
+      const canProceed = await checkAndChargeForNewChat();
+      // Marquer la vérification comme faite pour ne pas la répéter
+      setPaymentChecked(true);
+
+      if (canProceed) {
+        setIsLoading(false); // Le chat peut s'afficher
+        // Scroll to bottom after loading
+        setTimeout(() => scrollViewRef.current?.scrollToEnd({ animated: true }), 100);
+      }
+    };
+    initializeChat();
 
     // --- AJOUT : S'abonner aux nouveaux messages en temps réel ---
     const setupSubscription = async () => {
@@ -128,7 +187,7 @@ export default function MarketplaceChat({
 
     // Mark messages as read when chat opens
     markMessagesAsRead();
-  }, [loadMessages]);
+  }, [checkAndChargeForNewChat, profileLoading, profile, paymentChecked]); // Dépend de la fonction de vérification
 
   const markMessagesAsRead = useCallback(async () => {
     try { // Supabase est déjà importé depuis config
@@ -172,10 +231,10 @@ export default function MarketplaceChat({
     // Remove phone numbers
     let sanitized = text.replace(/\d{10,}/g, '[NUMÉRO MASQUÉ]');
     sanitized = sanitized.replace(/\d{2,}[-.\s]\d{2,}[-.\s]\d{2,}/g, '[NUMÉRO MASQUÉ]');
-    
+
     // Remove email addresses
     sanitized = sanitized.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[EMAIL MASQUÉ]');
-    
+
     return sanitized;
   };
 
@@ -368,6 +427,14 @@ export default function MarketplaceChat({
     );
   };
 
+  // Affiche un écran de chargement pendant la vérification initiale
+  if (isLoading) {
+    return (
+      <View style={styles.loadingContainer}>
+        <Text>Vérification en cours...</Text>
+      </View>
+    );
+  }
   return (
     <KeyboardAvoidingView
       style={styles.container}
@@ -454,6 +521,11 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: colors.background,
+  },
+  loadingContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   header: {
     flexDirection: 'row',

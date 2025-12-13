@@ -2,20 +2,19 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { SafeAreaView, View, Text, StyleSheet, ScrollView, TouchableOpacity, Alert, BackHandler, ActivityIndicator, RefreshControl } from 'react-native';
 import { router, useFocusEffect } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { colors, commonStyles } from '../styles/commonStyles';
 import Icon from '../components/Icon';
-import DashboardCard from '../components/DashboardCard';
 import SimpleBottomSheet from '../components/BottomSheet';
 import MedicalProphylaxis from '../components/health/MedicalProphylaxis';
 import HealthUpdateForm from '../components/health/HealthUpdateForm';
 import ProphylaxisPlan from '../components/health/SanitaryProphylaxis';
-import LiveAIRecommendations from '../components/LiveAIRecommendations'; // Importation correcte
-import { heuristicsModel } from '../lib/liveAI';
-import { useData } from '../hooks/useData';
-import { useFinance } from '../hooks/useFinance';
-import { supabase } from '../config'; // Import supabase directly
-import { useDataCollector } from '../src/hooks/useDataCollector';
+import MedicalProphylaxisPlan from '../components/health/MedicalProphylaxisPlan';
+import AddVaccinationForm from '../components/health/AddVaccinationForm'; // Importer le nouveau formulaire
+import { useAuth } from '../hooks/useAuth';
+import LiveAIRecommendations from '../components/LiveAIRecommendations'; // --- NOUVEAU : Importer le composant de recommandations ---
+import { useSubscription } from '../contexts/SubscriptionContext'; // --- NOUVEAU : Importer le hook d'abonnement fiable ---
+import { heuristicsModel, AIResult } from '../lib/liveAI';
+import { supabase } from '../config';
 
 interface HistoryItem {
   id: string;
@@ -25,239 +24,120 @@ interface HistoryItem {
 }
 
 export default function HealthScreen() {
-  // existing bottom sheet states
   const [isProphylaxisVisible, setIsProphylaxisVisible] = useState(false);
   const [isHealthUpdateVisible, setIsHealthUpdateVisible] = useState(false);
   const [isSanitaryVisible, setIsSanitaryVisible] = useState(false);
-
-  // history
-  const [history, setHistory] = useState<HistoryItem[]>([]); // Note: setHistory is not used, consider removing if not needed.
-
-
-  // Real data hooks
-  const { lots, stock, loadLots, loadStock } = useData();
-  const [isDataLoading, setIsDataLoading] = useState(false); // Initial state false
-  const { financialSummary } = useFinance('month');
-
-  const { trackAIAnalysis } = useDataCollector();
-  // Load ration data for consumption analysis
-  const [lotRations, setLotRations] = useState<{[lotId: string]: any}>({});
-
-  // --- NOUVEAU : Centralisation du calcul de l'IA ---
-  const [aiResult, setAiResult] = useState<any>(null);
-  const [aiPolling, setAiPolling] = useState(true); // Note: setAiPolling is not used, consider removing if not needed.
+  const [isMedicalPlanVisible, setIsMedicalPlanVisible] = useState(false);
+  const [isAddVaccinationVisible, setIsAddVaccinationVisible] = useState(false); // Nouvel état
+  const [healthData, setHealthData] = useState<{ kpis: any, lots: any[] } | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [stockData, setStockData] = useState<any | null>(null); // --- NOUVEAU : Pour les données de stock ---
+  const [aiResult, setAiResult] = useState<AIResult | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedLotId, setSelectedLotId] = useState<string | null>(null);
+  const [aiMetrics, setAiMetrics] = useState<any>(null);
 
-  // Gérer le bouton retour physique sur Android
+  const { user } = useAuth();
+  const { subscription } = useSubscription(); // --- NOUVEAU : Utiliser le contexte d'abonnement ---
+
+  const loadScreenData = useCallback(async () => {
+    if (!user) return;
+    setIsLoading(true);
+    try {
+      console.log('❤️ Health Screen: Loading all data...');
+      const [healthResult, stockResult] = await Promise.all([
+        supabase.rpc('get_health_dashboard_overview', { p_user_id: user.id }),
+        supabase.rpc('get_stock_overview', { p_user_id: user.id }) // --- NOUVEAU : Appel RPC pour le stock ---
+      ]);
+
+      if (healthResult.error) throw healthResult.error;
+      if (stockResult.error) throw stockResult.error;
+
+      console.log('✅ Received health overview from RPC:', healthResult.data);
+      console.log('✅ Received stock overview from RPC:', stockResult.data);
+      setHealthData(healthResult.data);
+      setStockData(stockResult.data); // --- NOUVEAU : Sauvegarder les données de stock ---
+
+      // --- NOUVEAU : Exécuter l'analyse IA avec les données de la RPC ---
+      // --- CORRECTION : Utiliser les données de santé ET de stock pour une analyse plus complète ---
+      if (healthResult.data && healthResult.data.kpis && healthResult.data.lots.length > 0 && stockResult.data) {
+        const { kpis: healthKpis, lots } = healthResult.data;
+        const { kpis: stockKpis } = stockResult.data;
+
+        // Calculer le pourcentage de stock restant (plus pertinent que la valeur absolue)
+        const totalInitialStock = stockResult.data.items.reduce((sum: number, item: any) => sum + (item.initial_quantity || 0), 0);
+        const totalCurrentStock = stockResult.data.items.reduce((sum: number, item: any) => sum + (item.quantity || 0), 0);
+        const stockPercent = totalInitialStock > 0 ? (totalCurrentStock / totalInitialStock) * 100 : 100;
+
+        // --- NOUVEAU : Calculer la couverture des rations ---
+        // Pourcentage de lots actifs qui ont une ration assignée
+        const lotsWithRation = lots.filter(lot => lot.has_ration_assigned).length;
+        const activeLotsCount = lots.filter(lot => lot.status === 'active').length;
+        const rationCoverage = activeLotsCount > 0 ? (lotsWithRation / activeLotsCount) * 100 : 100;
+
+        // --- NOUVEAU : Calculer la consommation journalière totale et son changement ---
+        const totalDailyFeedConsumptionKg = stockResult.data.items.reduce((sum: number, item: any) => {
+          if (item.category === 'feed' && item.daily_consumption) {
+            return sum + item.daily_consumption; // Assuming daily_consumption is in kg
+          }
+          return sum;
+        }, 0);
+
+        const totalBirds = healthKpis.total_birds || 0;
+        let consumptionChangePct = 0;
+        let consumptionChangeReason: 'low_ration' | 'low_stock' | 'low_profit' | 'good' | 'normal' | null = 'normal';
+
+        if (totalBirds > 0) {
+          const averageConsumptionPerBirdKg = totalDailyFeedConsumptionKg / totalBirds;
+          const idealConsumptionPerBirdKg = 0.1; // Example: 100g/bird/day, adjust as needed
+
+          consumptionChangePct = ((averageConsumptionPerBirdKg - idealConsumptionPerBirdKg) / idealConsumptionPerBirdKg) * 100;
+          consumptionChangePct = parseFloat(consumptionChangePct.toFixed(1));
+        }
+
+        const snapshot = {
+          mortalityPct: healthKpis.average_mortality_rate || 0,
+          symptomCount: healthKpis.total_symptom_count || 0,
+          lastVaccineDays: lots[0].days_since_last_vaccine || 90,
+          rationCoverage: rationCoverage,
+          consumptionChangePct: consumptionChangePct,
+          stockPercent: stockPercent,
+        };
+        console.log('🧠 Building snapshot for LiveAI:', snapshot);
+        setAiMetrics(snapshot);
+        const result = heuristicsModel(snapshot);
+        setAiResult(result);
+      }
+    } catch (error: any) {
+      console.error("Error loading health screen data:", error);
+      Alert.alert("Erreur", "Impossible de charger les données de l'écran de santé.");
+      setHealthData(null);
+    } finally {
+      setIsLoading(false);
+      setIsRefreshing(false);
+    }
+  }, [user]);
+
   useFocusEffect(
     useCallback(() => {
+      loadScreenData();
       const onBackPress = () => {
-        // Rediriger vers le tableau de bord au lieu de quitter l'app
         router.replace('/dashboard');
-        return true; // Empêche le comportement par défaut (quitter l'app)
+        return true;
       };
-
       const subscription = BackHandler.addEventListener('hardwareBackPress', onBackPress);
-
       return () => subscription.remove();
-    }, [])
+    }, [loadScreenData])
   );
 
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
-    loadData(true).finally(() => setIsRefreshing(false));
-  }, []);
+    loadScreenData().finally(() => setIsRefreshing(false));
+  }, [loadScreenData]);
 
-  // --- NOUVEAU : Recharger les lots quand l'écran est focus ---
-  useFocusEffect(
-    useCallback(() => {
-      loadData();
-    }, [])
-  );
-
-  const loadData = useCallback(async (isManualRefresh = false) => {
-        console.log('🔄 Health screen focused, reloading data...');
-        const { data: { user } } = await supabase.auth.getUser();
-        if (!user) return;
-
-        const { data, error } = await supabase
-          .from('ai_health_analyses')
-          .select('id, diagnosis, created_at')
-          .eq('user_id', user.id)
-          .order('created_at', { ascending: false })
-          .limit(5); // Charger les 5 plus récentes
-
-        if (error) throw error;
-
-        // Transformer les données pour correspondre à l'interface HistoryItem
-        const formattedHistory = data.map(item => ({ id: item.id, type: 'analyse', title: item.diagnosis, date: item.created_at }));
-        setHistory(formattedHistory);
-        
-        // On ne recharge que si c'est un refresh manuel ou si les données ne sont pas là
-        if (isManualRefresh) {
-          setIsDataLoading(true);
-          await Promise.all([loadLots(), loadStock()]);
-          setIsDataLoading(false);
-        }
-  }, [loadLots, loadStock]);
-  // load history (existing)
-  useFocusEffect(useCallback(() => {
-    const loadAnalysisHistory = async () => {
-      try { // Supabase est déjà importé depuis config
-      } catch (error) {
-        console.error("Failed to load AI analysis history from Supabase.", error);
-      }
-    };
-    loadAnalysisHistory();
-  }, []));
-
-  // Build snapshot from real app data
-  const buildSnapshotFromState = () => {
-    const activeLots = lots?.filter(l => l.status === 'active') || [];
-  
-    // Filtrer les lots avec données valides uniquement
-    const validLots = activeLots.filter(lot => 
-      typeof lot.initial_quantity === 'number' && 
-      lot.initial_quantity > 0 &&
-      typeof lot.mortality === 'number' &&
-      lot.mortality >= 0 &&
-      lot.mortality <= lot.initial_quantity
-    );
-  
-    if (validLots.length === 0) {
-      console.log('⚠️ Aucun lot valide pour le calcul de mortalité');
-      return {
-        mortalityRate: 0,
-        mortalityPctForAI: 0,
-        consumptionChangePct: 5,
-        consumptionChangeReason: 'normal' as const,
-        symptomCount: 0,
-        lastVaccineDays: 90,
-        stockPercent: 100,
-      };
-    }
-  
-    // Calcul pondéré du taux de mortalité GLOBAL
-    const totalMortality = validLots.reduce((sum, lot) => sum + lot.mortality, 0);
-    const totalInitialQuantity = validLots.reduce((sum, lot) => sum + lot.initial_quantity, 0);
-    const mortalityRate = totalInitialQuantity > 0 
-      ? (totalMortality / totalInitialQuantity) * 100 
-      : 0;
-  
-    // 🔧 CORRECTION : Plafond réaliste pour l'IA (0-25%)
-    const mortalityPctForAI = Math.max(0, Math.min(25, mortalityRate));
-  
-    // 📊 LOGGING DÉTAILLÉ
-    console.log('🔍 Calcul du taux de mortalité:');
-    console.log(`  - Lots actifs: ${activeLots.length}`);
-    console.log(`  - Lots valides: ${validLots.length}`);
-    console.log(`  - Total mortalité: ${totalMortality}`);
-    console.log(`  - Total initial: ${totalInitialQuantity}`);
-    console.log(`  - Taux calculé: ${mortalityRate.toFixed(2)}%`);
-    console.log(`  - Taux envoyé à l'IA: ${mortalityPctForAI.toFixed(2)}%`);
-  
-    // Déterminer le niveau d'alerte
-    let alertLevel: string;
-    if (mortalityRate > 15) {
-      alertLevel = '🔴 CATASTROPHIQUE';
-    } else if (mortalityRate > 10) {
-      alertLevel = '🔴 CRITIQUE';
-    } else if (mortalityRate > 5) {
-      alertLevel = '🟠 ÉLEVÉ';
-    } else if (mortalityRate > 2) {
-      alertLevel = '🟡 MODÉRÉ';
-    } else {
-      alertLevel = '🟢 NORMAL';
-    }
-    console.log(`  - Niveau d'alerte: ${alertLevel}`);
-  
-    // Détail par lot
-    validLots.forEach(lot => {
-      const lotRate = (lot.mortality / lot.initial_quantity) * 100;
-      const lotAlert = lotRate > 10 ? '🔴' : lotRate > 5 ? '🟠' : lotRate > 2 ? '🟡' : '🟢';
-      console.log(`  ${lotAlert} ${lot.name}: ${lot.mortality}/${lot.initial_quantity} = ${lotRate.toFixed(2)}%`);
-    });
-  
-    // Calculate stock levels
-    const feedStockItems = stock.filter(s => s.category === 'feed');
-    const totalFeedStock = feedStockItems.length;
-    const lowFeedStockItems = feedStockItems.filter(s => s.quantity <= s.minThreshold).length;
-    const stockPercent = totalFeedStock > 0 
-      ? ((totalFeedStock - lowFeedStockItems) / totalFeedStock) * 100 
-      : 100;
-  
-    // Calculate financial health
-    const profitMargin = financialSummary?.monthlyProfitMargin || 0;
-  
-    // Calculate ration coverage
-    const lotsWithRations = activeLots.filter(lot => 
-      lotRations[lot.id] !== null && lotRations[lot.id] !== undefined
-    ).length;
-    const rationCoverage = activeLots.length > 0 
-      ? lotsWithRations / activeLots.length 
-      : 0;
-  
-    // Consumption change calculation
-    let consumptionChangePct = 0;
-    let consumptionChangeReason: 'low_ration' | 'low_stock' | 'low_profit' | 'good' | 'normal' | null = null;
-  
-    if (activeLots.length > 0) {
-      if (rationCoverage < 0.3) {
-        consumptionChangePct = -20;
-        consumptionChangeReason = 'low_ration';
-      } else if (stockPercent < 30) {
-        consumptionChangePct = -10;
-        consumptionChangeReason = 'low_stock';
-      } else if (profitMargin < 10) {
-        consumptionChangePct = -5;
-        consumptionChangeReason = 'low_profit';
-      } else if (rationCoverage > 0.8 && stockPercent > 70) {
-        consumptionChangePct = 10;
-        consumptionChangeReason = 'good';
-      } else {
-        consumptionChangePct = 5;
-        consumptionChangeReason = 'normal';
-      }
-    }
-  
-    // Calculate symptoms from all active lots
-    const symptomCount = activeLots.reduce((count, lot) => {
-      if (Array.isArray(lot.symptoms)) {
-        return count + lot.symptoms.length;
-      }
-      return count;
-    }, 0);
-  
-    // Calculate days since last vaccination
-    let lastVaccineDays = 90;
-    const allVaccinations = lots?.flatMap(lot => lot.vaccinations || []) || [];
-    if (allVaccinations.length > 0) {
-      const mostRecentCompletionDate = allVaccinations
-        .filter(v => v.completed_date)
-        .map(v => new Date(v.completed_date))
-        .sort((a, b) => b.getTime() - a.getTime())[0];
-  
-      if (mostRecentCompletionDate) {
-        const today = new Date();
-        lastVaccineDays = Math.floor(
-          (today.getTime() - mostRecentCompletionDate.getTime()) / (1000 * 60 * 60 * 24)
-        );
-      }
-    }
-  
-    const snapshot = {
-      mortalityRate: mortalityRate, // Taux réel non plafonné (21.59%)
-      mortalityPctForAI: mortalityPctForAI, // Taux plafonné pour l'IA (0-25%)
-      consumptionChangePct,
-      consumptionChangeReason,
-      symptomCount,
-      lastVaccineDays,
-      stockPercent: Math.max(0, Math.min(100, stockPercent)),
-    };
-  
-    console.log('📈 Final AI snapshot:', snapshot);
-    return snapshot;
-  };
+  const handleHealthUpdate = useCallback(() => { // Renamed from onUpdate
+    loadScreenData();
+  }, [loadScreenData]);
 
   const getHealthScoreColor = (score: number) => {
     if (score >= 80) return colors.success;
@@ -271,141 +151,38 @@ export default function HealthScreen() {
     return colors.error;
   };
 
-  // --- CORRECTION : Centralisation des calculs des KPIs dans un seul useMemo ---
-  const { healthScore, mortalityRate, symptomCount, lastVaccineDays } = useMemo(() => {
-    if (isDataLoading || !lots || !stock || !financialSummary) {
-      return { healthScore: 0, mortalityRate: 0, symptomCount: 0, lastVaccineDays: 0 }; // Valeurs par défaut
-    } // --- CORRECTION : Dépendances stabilisées ---
-    const snapshot = buildSnapshotFromState();
+  const { global_health_score, average_mortality_rate, total_symptom_count } = healthData?.kpis || {};
+  const hasValidData = healthData && healthData.kpis;
 
-    // --- CORRECTION : Override direct pour la mortalité très élevée ---
-    if (snapshot.mortalityRate > 10) { // Si la mortalité réelle dépasse 10%
-      return { healthScore: 5, mortalityRate: snapshot.mortalityRate }; // Le score de santé est très bas
-    }
-
-    const result = heuristicsModel(snapshot);
-    const score = Math.round(100 - (result?.riskScore || 0));
-    
-    // --- NOUVEAU : Suivi de l'analyse IA Heuristique ---
-    trackAIAnalysis(
-      'health_score_heuristic',
-      0, // La durée n'est pas pertinente ici car c'est synchrone
-      true,
-      {
-        riskScore: result?.riskScore,
-        level: result?.level,
-        causesCount: result?.causes?.length,
-        recommendationsCount: result?.recommendations?.length,
-        finalHealthScore: score,
-      }
-    );
-
-    // --- CORRECTION : S'assurer que le score de santé reflète la gravité de la mortalité ---
-    // Si la mortalité est très élevée, le score de santé doit être bas, même si d'autres facteurs sont bons.
-    const finalScore = Math.min(score, 100 - (snapshot.mortalityRate * 1.5));
-
-    return { 
-      healthScore: score,
-      mortalityRate: snapshot.mortalityRate,
-      symptomCount: snapshot.symptomCount,
-      lastVaccineDays: snapshot.lastVaccineDays,
-    };
-  }, [isDataLoading, lots, stock, financialSummary, lotRations]);
-  const runAI = async () => {
-    try {
-      const snapshot = buildSnapshotFromState();
-      let res = heuristicsModel(snapshot);
-
-      // --- AJOUT DE LA LOGIQUE ---
-      // Traduire la raison de la variation de consommation en une cause explicite.
-      const { consumptionChangeReason } = snapshot;
-      let consumptionCause: string | null = null;
-
-      switch (consumptionChangeReason) {
-        case 'low_ration':
-          consumptionCause = "Moins de 30% des lots ont une ration définie, impactant la consommation.";
-          break;
-        case 'low_stock':
-          consumptionCause = "Niveau de stock d'aliments bas (< 30%), risquant de limiter la consommation.";
-          break;
-        case 'low_profit':
-          consumptionCause = "Marge de profit faible (< 10%), risque sur la qualité/quantité des aliments.";
-          break;
-      }
-
-      // Ajouter cette cause à la liste des causes identifiées si elle existe.
-      if (consumptionCause) {
-        res.causes = [consumptionCause, ...res.causes];
-      }
-
-      setAiResult(res); // Mettre à jour l'état avec le résultat enrichi.
-      return res;
-    } catch (e) {
-      console.warn('AI run failed', e);
-      setAiResult(null);
+  const handleProphylaxisPress = () => {
+    // --- CORRECTION : Ouvre la sélection de lot au lieu d'un plan générique ---
+    if (healthData && healthData.lots.length > 0) {
+      setIsMedicalPlanVisible(true); // Ouvre la modale de sélection de lot
+    } else {
+      Alert.alert("Aucun lot actif", "Vous devez avoir au moins un lot actif pour voir un plan de vaccination.");
     }
   };
 
-  // Load ration data
-  const loadLotRations = useCallback(async () => {
-    if (!lots.length) return;
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
-
-      const { data, error } = await supabase
-        .from('custom_feed_rations')
-        .select('*')
-        .eq('user_id', user.id)
-        .not('lot_id', 'is', null)
-        .order('created_at', { ascending: false });
-
-      if (error) {
-        console.log('⚠️ Error loading rations:', error);
-        return;
-      }
-
-      // Group rations by lot_id, keeping only the most recent one
-      const rationsByLot: {[lotId: string]: any} = {};
-      lots.forEach(lot => {
-        rationsByLot[lot.id] = null;
-      });
-
-      data?.forEach((ration: any) => {
-        if (ration.lot_id && !rationsByLot[ration.lot_id]) {
-          rationsByLot[ration.lot_id] = ration;
-        }
-      });
-
-      setLotRations(rationsByLot);
-    } catch (error) {
-      console.error('❌ Error loading lot rations:', error);
+  const handleSanitaryPlanPress = () => {
+    if (healthData && healthData.lots.length > 0) {
+      setIsSanitaryVisible(true); // Ouvre la modale de sélection de lot
+    } else {
+      Alert.alert("Aucun lot actif", "Vous devez avoir au moins un lot actif pour voir un plan sanitaire.");
     }
-  }, [lots]);
-  
-  useEffect(() => {
-    if (lots.length > 0) {
-      loadLotRations();
-    }
-  }, [lots, loadLotRations]);
+  };
 
-  useEffect(() => {
-    let timer: any;
-    runAI();
-    if (aiPolling) {
-      timer = setInterval(() => runAI(), 120000); // every 2 minutes
+  const handleAiAnalysisPress = () => {
+    // --- CORRECTION : Vérifier le statut de l'abonnement depuis le bon contexte ---
+    if (subscription?.status === 'active') {
+      router.push('/ai-analysis');
+    } else {
+      router.push('/subscription-plans');
     }
-    return () => clearInterval(timer);
-  }, [aiPolling, lots, stock, financialSummary, lotRations]); // Les dépendances sont maintenant stables
+  };
 
-  // history renderer
   const renderHistoryItem = (item: HistoryItem) => (
     <View key={item.id} style={styles.historyItem}>
-      <Icon
-        name={'hardware-chip'} // Toujours l'icône de l'IA
-        size={24}
-        color={item.type === 'vaccin' ? colors.primary : colors.orange}
-      />
+      <Icon name={'hardware-chip'} size={24} color={item.type === 'vaccin' ? colors.primary : colors.orange} />
       <View style={styles.historyTextContainer}>
         <Text style={styles.historyTitle}>{item.title}</Text>
         <Text style={styles.historyDate}>{new Date(item.date).toLocaleDateString()}</Text>
@@ -413,55 +190,13 @@ export default function HealthScreen() {
     </View>
   );
 
-  const onOrder = (productId?: string) => {
-    // Navigate to marketplace with product filter
-    if (productId) {
-      router.push(`/marketplace?product=${productId}`);
-    } else {
-      router.push('/marketplace');
-    }
-  };
-
-  const onApplyRecommendation = (rec: any) => {
-    // Add to health history and show confirmation
-    const addToHistory = async () => {
-      try {
-        const newHistoryItem = {
-          type: 'analyse' as const,
-          title: `Recommandation IA: ${rec.text.substring(0, 30)}...`,
-          date: new Date().toISOString(),
-        };
-
-        const existingHistoryJson = await AsyncStorage.getItem('@healthHistory');
-        const existingHistory = existingHistoryJson ? JSON.parse(existingHistoryJson) : [];
-
-        const updatedHistory = [newHistoryItem, ...existingHistory].slice(0, 20);
-        await AsyncStorage.setItem('@healthHistory', JSON.stringify(updatedHistory));
-
-        Alert.alert('✅ Recommandation appliquée', 'Cette action a été ajoutée à votre historique de santé.');
-      } catch (error) {
-        console.error('Error saving recommendation to history:', error);
-        Alert.alert('Erreur', 'Impossible d\'enregistrer la recommandation.');
-      }
-    };
-
-    Alert.alert(
-      'Appliquer la recommandation',
-      rec.text,
-      [
-        { text: 'Annuler', style: 'cancel' },
-        { text: 'Appliquer', onPress: addToHistory }
-      ]
-    );
-  };
-
-  // --- NOUVEAU : Affichage de l'écran de chargement ---
-  if (isDataLoading) {
+  if (isLoading && !healthData) {
     return (
       <SafeAreaView style={styles.loadingSafeArea}>
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color={colors.primary} />
-          <Text style={styles.loadingText}>Chargement des données de santé...</Text>
+          <Text style={styles.loadingText}>Récupération des lots, veuillez patienter...</Text>
+          <Text style={[styles.loadingText, { marginTop: 8, fontSize: 13 }]}>L'application attend les données de votre élevage avant de calculer les indicateurs.</Text>
         </View>
       </SafeAreaView>
     );
@@ -469,15 +204,9 @@ export default function HealthScreen() {
 
   return (
     <SafeAreaView style={styles.container} edges={['top']}>
-      <LinearGradient
-        colors={['#1e3a8a', '#1e293b']}
-        style={styles.headerGradient}
-      >
+      <LinearGradient colors={['#1e3a8a', '#1e293b']} style={styles.headerGradient}>
         <View style={styles.headerContent}>
-          <TouchableOpacity
-            style={styles.backButton}
-            onPress={() => router.replace('/dashboard')}
-          >
+          <TouchableOpacity style={styles.backButton} onPress={() => router.replace('/dashboard')}>
             <Icon name="arrow-back" size={24} color="#fff" />
           </TouchableOpacity>
           <View>
@@ -488,121 +217,136 @@ export default function HealthScreen() {
         <View style={styles.headerMetrics}>
           <View style={styles.mainMetricCard}>
             <Text style={styles.mainMetricLabel}>Indice de Santé Global</Text>
-            <Text style={[styles.mainMetricValue, { color: getHealthScoreColor(healthScore) }]}
-            >
-              {healthScore}%
-            </Text>
+            <Text style={[styles.mainMetricValue, { color: hasValidData ? getHealthScoreColor(global_health_score) : colors.textSecondary }]}>{hasValidData ? `${Math.round(global_health_score)}%` : 'N/A'}</Text>
           </View>
         </View>
       </LinearGradient>
 
       <ScrollView
         style={styles.scrollView}
-        refreshControl={
-          <RefreshControl refreshing={isRefreshing} onRefresh={handleRefresh} tintColor={colors.primary} />
-        }
+        refreshControl={<RefreshControl refreshing={isRefreshing} onRefresh={handleRefresh} tintColor={colors.primary} />}
       >
-        {/* KPI Grid */}
         <View style={styles.kpiGrid}>
           <View style={[styles.kpiCard, styles.kpiCardFull]}>
-            <Icon name="trending-down" size={24} color={getMortalityColor(mortalityRate)} />
-            <Text style={[styles.kpiValue, { color: getMortalityColor(mortalityRate) }]}
-            >
-              {mortalityRate.toFixed(1)}%
-            </Text>
+            <Icon name="trending-down" size={24} color={hasValidData ? getMortalityColor(average_mortality_rate) : colors.textSecondary} />
+            <Text style={[styles.kpiValue, { color: hasValidData ? getMortalityColor(average_mortality_rate) : colors.textSecondary }]}>{hasValidData ? `${average_mortality_rate.toFixed(1)}%` : 'N/A'}</Text>
             <Text style={styles.kpiLabel}>Mortalité</Text>
           </View>
           <View style={[styles.kpiCard, styles.kpiCardHalf]}>
-            <Icon name="pulse" size={24} color={colors.warning} />
-            <Text style={styles.kpiValue}>{symptomCount}</Text>
+            <Icon name="pulse" size={24} color={hasValidData ? colors.warning : colors.textSecondary} />
+            <Text style={[styles.kpiValue, { color: hasValidData ? colors.text : colors.textSecondary }]}>{total_symptom_count || 0}</Text>
             <Text style={styles.kpiLabel}>Symptômes</Text>
           </View>
           <View style={[styles.kpiCard, styles.kpiCardHalf]}>
-            <Icon name="shield-checkmark" size={24} color={colors.primary} />
-            <Text style={styles.kpiValue}>{lastVaccineDays}</Text>
+            <Icon name="shield-checkmark" size={24} color={hasValidData ? colors.primary : colors.textSecondary} />
+            <Text style={[styles.kpiValue, { color: hasValidData ? colors.text : colors.textSecondary }]}>{healthData?.lots[0]?.days_since_last_vaccine || 'N/A'}</Text>
             <Text style={styles.kpiLabel}>Jours depuis vaccin</Text>
           </View>
         </View>
 
-        {/* AI Panel */}
-        {aiResult && (
+        {/* La section des lots enrichis par la RPC */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>🩺 Actions Sanitaires</Text>
+          <View style={styles.actionsGrid}>
+            <ActionCard title="Analyse par IA" subtitle="Scanner via photo" iconName="camera" onPress={handleAiAnalysisPress} />
+            <ActionCard title="Ajouter Vaccin/Traitement" subtitle="Action rapide" iconName="add" onPress={() => setIsAddVaccinationVisible(true)} />
+            <ActionCard title="Prophylaxie Médicale" subtitle="Voir le plan" iconName="shield-checkmark" onPress={handleProphylaxisPress} />
+            <ActionCard title="Mise à Jour Quotidienne" subtitle="Malades & mortalité" iconName="pulse" onPress={() => { setSelectedLotId(null); setIsHealthUpdateVisible(true); }} />
+            <ActionCard title="Prophylaxie Sanitaire" subtitle="Nettoyage & biosécurité" iconName="water" onPress={() => setIsSanitaryVisible(true)} />
+          </View>
+        </View>
+
+        {healthData?.lots && healthData.lots.length > 0 && (
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>🔬 Analyse & Recommandations IA</Text>
+            <Text style={styles.sectionTitle}>État des Lots Actifs</Text>
+            {healthData.lots.map((lot: any) => (
+              <View key={lot.id} style={styles.lotCard}>
+                <Text style={styles.lotName}>{lot.name}</Text>
+                <Text style={styles.lotDetail}>Score de Risque: <Text style={{ fontWeight: 'bold', color: getHealthScoreColor(100 - lot.risk_score) }}>{lot.risk_score.toFixed(0)}</Text></Text>
+                <Text style={styles.lotDetail}>Prochaine Tâche: {lot.next_prophylaxis_task?.title || 'Aucune'} (le {lot.next_prophylaxis_task ? new Date(lot.next_prophylaxis_task.due_date).toLocaleDateString() : ''})</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {/* --- NOUVEAU : Affichage des recommandations de l'IA --- */}
+        {aiResult && (
+          <View style={[styles.section, { paddingHorizontal: 0 }]}>
             <LiveAIRecommendations
               result={{
                 ...aiResult,
-                mortalityPct: buildSnapshotFromState().mortalityRate, // CORRIGÉ : Utilise la valeur réelle pour l'affichage
-                consumptionChangePct: buildSnapshotFromState().consumptionChangePct,
-                stockPercent: buildSnapshotFromState().stockPercent,
-                rationCoverage: (() => {
-                  const lotsWithRations = lots.filter(lot => lotRations[lot.id] !== null && lotRations[lot.id] !== undefined).length;
-                  return lots.length > 0 ? lotsWithRations / lots.length : 0;
-                })()
+                mortalityPct: aiMetrics?.mortalityPct || 0,
+                stockPercent: aiMetrics?.stockPercent || 0,
+                rationCoverage: aiMetrics?.rationCoverage || 0,
               }}
-              onOrder={onOrder}
-              onApply={onApplyRecommendation}
+              onOrder={(productId) => router.push({ pathname: '/marketplace', params: { productId } })}
             />
           </View>
         )}
 
-        {/* Actions Menu */}
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>🩺 Actions Sanitaires</Text>
-          <ActionCard
-            title="Prophylaxie Médicale"
-            subtitle="Vaccins & traitements"
-            iconName="shield-checkmark"
-            onPress={() => setIsProphylaxisVisible(true)}
-          />
-          <ActionCard
-            title="Mise à Jour Quotidienne"
-            subtitle="Malades & mortalité"
-            iconName="pulse"
-            onPress={() => setIsHealthUpdateVisible(true)}
-          />
-          <ActionCard
-            title="Prophylaxie Sanitaire"
-            subtitle="Nettoyage & biosécurité"
-            iconName="water-outline"
-            onPress={() => setIsSanitaryVisible(true)}
-          />
-          <ActionCard
-            title="Analyse par IA"
-            subtitle="Scanner via photo"
-            iconName="camera"
-            onPress={() => router.push('/ai-analysis')}
-          />
-        </View>
-
-        {/* History */}
         <View style={styles.historySection}>
           <Text style={styles.sectionTitle}>Historique des analyses et vaccins</Text>
-          {history.length > 0 ? history.map(renderHistoryItem) : (
-            <View style={styles.emptyState}>
-              <Icon name="time" size={48} color={colors.textSecondary} />
-              <Text style={styles.emptyStateText}>Aucun historique récent</Text>
-            </View>
-          )}
+          {/* L'historique peut être ajouté à la RPC plus tard */}
+          <View style={styles.emptyState}>
+            <Icon name="time" size={48} color={colors.textSecondary} />
+            <Text style={styles.emptyStateText}>Aucun historique récent</Text>
+          </View>
         </View>
       </ScrollView>
 
-      <SimpleBottomSheet isVisible={isProphylaxisVisible} onClose={() => setIsProphylaxisVisible(false)}>
-        <MedicalProphylaxis onClose={() => setIsProphylaxisVisible(false)} />
+      {/* --- CORRECTION : Ajout de la logique de sélection de lot pour le plan médical --- */}
+      <SimpleBottomSheet isVisible={isMedicalPlanVisible} onClose={() => { setIsMedicalPlanVisible(false); setSelectedLotId(null); }}>
+        {selectedLotId ? (
+          <MedicalProphylaxisPlan
+            lotId={selectedLotId} // Passe l'ID du lot au composant
+            onClose={() => { setIsMedicalPlanVisible(false); setSelectedLotId(null); }}
+            onBack={() => setSelectedLotId(null)} // --- NOUVEAU : Gère le clic sur la flèche de retour ---
+            onAddVaccination={() => {
+              setIsMedicalPlanVisible(false); // Ferme la modale du plan
+              setIsAddVaccinationVisible(true); // Ouvre la modale d'ajout
+            }}
+          />
+        ) : (
+          <View style={styles.lotSelectorContainer}>
+            <Text style={styles.sectionTitle}>Choisir un lot pour le plan médical</Text>
+            {healthData?.lots.map((lot: any) => (
+              <TouchableOpacity key={lot.id} style={styles.lotSelectorItem} onPress={() => setSelectedLotId(lot.id)}>
+                <Text style={styles.lotSelectorText}>{lot.name}</Text>
+                <Icon name="chevron-forward" size={24} color={colors.primary} />
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
       </SimpleBottomSheet>
 
+      <SimpleBottomSheet isVisible={isAddVaccinationVisible} onClose={() => setIsAddVaccinationVisible(false)}>
+        <AddVaccinationForm
+          onClose={() => setIsAddVaccinationVisible(false)}
+          onSaveSuccess={loadScreenData} // Recharger les données après ajout
+        />
+      </SimpleBottomSheet>
       <SimpleBottomSheet isVisible={isHealthUpdateVisible} onClose={() => setIsHealthUpdateVisible(false)}>
-        <HealthUpdateForm onClose={() => setIsHealthUpdateVisible(false)} onUpdate={() => {}} />
+        <HealthUpdateForm onClose={() => setIsHealthUpdateVisible(false)} onUpdate={handleHealthUpdate} />
       </SimpleBottomSheet>
-
       <SimpleBottomSheet isVisible={isSanitaryVisible} onClose={() => setIsSanitaryVisible(false)}>
-        <ProphylaxisPlan onClose={() => setIsSanitaryVisible(false)} />
+        {selectedLotId ? (
+          <ProphylaxisPlan lotId={selectedLotId} onClose={() => { setIsSanitaryVisible(false); setSelectedLotId(null); }} />
+        ) : (
+          <View style={styles.lotSelectorContainer}>
+            <Text style={styles.sectionTitle}>Choisir un lot</Text>
+            {healthData?.lots.map((lot: any) => (
+              <TouchableOpacity key={lot.id} style={styles.lotSelectorItem} onPress={() => setSelectedLotId(lot.id)}>
+                <Text style={styles.lotSelectorText}>{lot.name}</Text>
+                <Icon name="chevron-forward" size={24} color={colors.primary} />
+              </TouchableOpacity>
+            ))}
+          </View>
+        )}
       </SimpleBottomSheet>
-
     </SafeAreaView>
   );
 }
 
-// Nouveau composant pour les cartes d'action
 const ActionCard = ({ title, subtitle, iconName, onPress }: { title: string, subtitle: string, iconName: any, onPress: () => void }) => (
   <TouchableOpacity style={styles.actionCard} onPress={onPress}>
     <View style={styles.actionIconContainer}>
@@ -617,132 +361,106 @@ const ActionCard = ({ title, subtitle, iconName, onPress }: { title: string, sub
 );
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f8fafc',
-  },
-  headerGradient: {
-    paddingBottom: 20,
-    borderBottomLeftRadius: 24,
-    borderBottomRightRadius: 24,
-  },
-  headerContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingTop: 16, // Réduction de la hauteur
-  },
-  backButton: {
-    marginRight: 16,
-  },
-  headerTitle: {
-    fontSize: 24,
-    fontWeight: '900',
-    color: '#fff',
-  },
-  headerSubtitle: {
-    fontSize: 14,
-    color: '#94a3b8',
-  },
-  headerMetrics: {
-    paddingHorizontal: 20,
-    marginTop: 16, // Réduction de la marge
-  },
+  container: { flex: 1, backgroundColor: '#f8fafc' }, // Correction: fafc au lieu de f8f8fc
+  headerGradient: { paddingBottom: 20, borderBottomLeftRadius: 24, borderBottomRightRadius: 24 },
+  headerContent: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 20, paddingTop: 16 },
+  backButton: { marginRight: 16 },
+  headerTitle: { fontSize: 24, fontWeight: '900', color: '#fff' },
+  headerSubtitle: { fontSize: 14, color: '#94a3b8' },
+  headerMetrics: { paddingHorizontal: 20, marginTop: 16 },
   mainMetricCard: {
     backgroundColor: 'rgba(255,255,255,0.1)',
     borderRadius: 16,
     padding: 20,
     alignItems: 'center',
+    shadowColor: '#000', // Ajout d'une ombre subtile
+    shadowOpacity: 0.1,
+    shadowRadius: 10,
   },
-  mainMetricLabel: {
-    fontSize: 16,
-    color: '#cbd5e1',
-    fontWeight: '600',
-    marginBottom: 8,
-  },
-  mainMetricValue: {
-    fontSize: 48,
-    fontWeight: '900',
-    color: '#fff',
-  },
-  scrollView: {
-    flex: 1,
-    marginTop: -10, // Pour que le contenu passe légèrement sous le header
-  },
-  kpiGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap', // Permet aux éléments de passer à la ligne
-    justifyContent: 'space-between', // Espace équitablement les cartes
-    paddingHorizontal: 16,
-    marginBottom: 16,
-    gap: 12, // Ajoute un espacement entre les cartes
-  },
-  kpiCard: {
-    backgroundColor: '#fff',
-    borderRadius: 16,
-    padding: 16,
-    alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 8,
-    elevation: 3,
-    width: '100%', // Par défaut, prend toute la largeur
-  },
-  kpiCardHalf: {
-    width: '48%', // Un peu moins de 50% pour gérer l'espacement
-  },
-  kpiCardFull: {
-    width: '100%',
-  },
-  kpiValue: {
-    fontSize: 22,
-    fontWeight: '800',
-    color: colors.text,
-    marginTop: 8,
-  },
-  kpiLabel: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    marginTop: 4,
-    textAlign: 'center',
-  },
-  section: {
-    paddingHorizontal: 16,
-    marginBottom: 24,
-  },
+  mainMetricLabel: { fontSize: 16, color: '#cbd5e1', fontWeight: '600', marginBottom: 8 },
+  mainMetricValue: { fontSize: 48, fontWeight: '900', color: '#fff' },
+  scrollView: { flex: 1, marginTop: -10 },
+  kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', paddingHorizontal: 16, marginBottom: 16, gap: 12 },
+  kpiCard: { backgroundColor: '#fff', borderRadius: 16, padding: 16, alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.05, shadowRadius: 8, elevation: 3, width: '100%' },
+  kpiCardHalf: { width: '48%' },
+  kpiCardFull: { width: '100%' },
+  kpiValue: { fontSize: 22, fontWeight: '800', color: colors.text, marginTop: 8 },
+  kpiLabel: { fontSize: 12, color: colors.textSecondary, marginTop: 4, textAlign: 'center' },
+  section: { paddingHorizontal: 16, marginBottom: 24 },
   sectionTitle: { fontSize: 18, fontWeight: '700', color: colors.text, marginBottom: 16 },
   historySection: { padding: 16 },
   historyItem: {
-    flexDirection: 'row', alignItems: 'center', backgroundColor: colors.backgroundAlt,
-    padding: 16, borderRadius: 12, marginBottom: 12
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.backgroundAlt,
+    padding: 16,
+    borderRadius: 12,
+    marginBottom: 12,
+    borderWidth: 1, // Ajout d'une bordure fine
+    borderColor: colors.border,
   },
   historyTextContainer: { flex: 1 },
   historyTitle: { fontSize: 16, fontWeight: '600', color: colors.text },
   historyDate: { fontSize: 14, color: colors.textSecondary, marginTop: 4 },
   emptyState: { alignItems: 'center', paddingVertical: 40 },
   emptyStateText: { marginTop: 16, fontSize: 16, color: colors.textSecondary },
-  // --- NOUVEAU : Styles pour le chargement ---
-  loadingSafeArea: {
-    flex: 1,
-    backgroundColor: '#f8fafc',
-  },
+  loadingSafeArea: { flex: 1, backgroundColor: '#f8fafc' },
   loadingContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+    paddingHorizontal: 40, // Ajouter un padding pour que le texte ne soit pas collé aux bords
   },
-  loadingText: {
-    marginTop: 16,
-    fontSize: 16,
-    color: colors.textSecondary,
+  loadingText: { marginTop: 16, fontSize: 16, color: colors.textSecondary },
+  actionsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    gap: 12,
   },
   actionCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
+    width: '48%', // Pour une grille 2x2
+    alignItems: 'center', // Centrer le contenu
     backgroundColor: '#fff',
     padding: 16,
+    borderRadius: 16,
+    marginBottom: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.05,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  actionIconContainer: {
+    width: 48,
+    height: 48,
+    borderRadius: 24, // Rendre le conteneur d'icône circulaire
+    backgroundColor: colors.primary + '15',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 12, // Espacer l'icône du texte
+  },
+  actionTextContainer: { flex: 1 },
+  actionTitle: {
+    fontSize: 14, // Réduire la taille pour la grille
+    fontWeight: '700',
+    color: colors.text,
+    textAlign: 'center', // Centrer le titre
+  },
+  actionSubtitle: {
+    fontSize: 12, // Réduire la taille pour la grille
+    color: colors.textSecondary,
+    marginTop: 4,
+    textAlign: 'center', // Centrer le sous-titre
+  },
+  centered: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 20 },
+  authMessage: { fontSize: 16, color: colors.textSecondary, textAlign: 'center', marginTop: 16, marginBottom: 20 },
+  authButton: { backgroundColor: colors.primary, paddingVertical: 12, paddingHorizontal: 24, borderRadius: 8 },
+  authButtonText: { color: colors.white, fontSize: 16, fontWeight: '600' },
+  lotCard: {
+    backgroundColor: '#fff',
     borderRadius: 12,
+    padding: 16,
     marginBottom: 12,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 1 },
@@ -750,26 +468,42 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
     elevation: 2,
   },
-  actionIconContainer: {
-    width: 48,
-    height: 48,
+  lotName: { fontSize: 16, fontWeight: '700', color: colors.text, marginBottom: 8 },
+  lotDetail: { fontSize: 14, color: colors.textSecondary, marginBottom: 4 },
+  aiResultCard: {
+    backgroundColor: colors.backgroundAlt,
     borderRadius: 12,
-    backgroundColor: colors.primary + '15',
-    justifyContent: 'center',
+    padding: 16,
+    borderLeftWidth: 4,
+    borderLeftColor: colors.primary,
+  },
+  aiResultTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: colors.primary,
+    marginBottom: 8,
+  },
+  aiRecommendation: {
+    fontSize: 14,
+    color: colors.text,
+    lineHeight: 20,
+    marginBottom: 4,
+  },
+  lotSelectorContainer: {
+    padding: 20,
+  },
+  lotSelectorItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
     alignItems: 'center',
-    marginRight: 16,
+    padding: 16,
+    backgroundColor: colors.backgroundAlt,
+    borderRadius: 12,
+    marginBottom: 12,
   },
-  actionTextContainer: {
-    flex: 1,
-  },
-  actionTitle: {
+  lotSelectorText: {
     fontSize: 16,
     fontWeight: '600',
     color: colors.text,
-  },
-  actionSubtitle: {
-    fontSize: 14,
-    color: colors.textSecondary,
-    marginTop: 4,
   },
 });

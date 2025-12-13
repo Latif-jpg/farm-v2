@@ -5,9 +5,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { router, useFocusEffect } from 'expo-router';
 import { colors, commonStyles } from '../styles/commonStyles';
 import Icon from '../components/Icon';
-import SimpleBottomSheet from '../components/BottomSheet';
+import SimpleBottomSheet from '../components/BottomSheet'; // --- NOTE : Import inutilisé, peut être retiré ---
 import MarketplaceChat from '../components/MarketplaceChat';
-import { getImageUrl, supabase } from '../config';
+import { getMarketplaceImageUrl, supabase } from '../config';
 
 interface Conversation {
   id: string;
@@ -103,7 +103,7 @@ export default function MarketplaceMessagesScreen() {
             other_user_id: otherUserId,
             product_name: product?.name || 'Produit',
             other_user_name: otherUserName || 'Utilisateur inconnu',
-            product_image: getImageUrl(product?.image),
+            product_image: getMarketplaceImageUrl(product?.image),
             last_message: msg.message,
             last_message_time: msg.created_at,
             unread_count: 0,
@@ -133,43 +133,28 @@ export default function MarketplaceMessagesScreen() {
 
   // Recharger les conversations quand l'écran est affiché
   useFocusEffect(
-    useCallback(() => {
+    React.useCallback(() => {
       loadConversations();
-
+  
       // Écouter les changements en temps réel
-      const setupRealtimeSubscription = async () => {
-        const subscription = supabase
-          .channel('marketplace_messages_changes')
-          .on(
-            'postgres_changes',
-            {
-              event: '*',
-              schema: 'public',
-              table: 'marketplace_messages'
-            },
-            (payload: any) => {
-              console.log('Realtime message received:', payload);
-              // --- OPTIMISATION : Mettre à jour seulement la conversation affectée ---
-              const newMessage = payload.new;
-              if (newMessage) {
-                // Recharger les conversations de manière optimisée
-                // ou mettre à jour l'état local directement pour une meilleure performance.
-                // Pour la simplicité, nous rechargeons, mais une mise à jour ciblée serait idéale.
-                loadConversations(); 
-              }
-            }
-          )
-          .subscribe();
-
-        // La fonction de nettoyage est retournée pour être appelée lors du démontage du composant
-        return () => {
-          subscription.unsubscribe();
-        };
+      const channel = supabase.channel('marketplace_messages_changes')
+        .on(
+          'postgres_changes',
+          { event: '*', schema: 'public', table: 'marketplace_messages' },
+          (payload) => {
+            console.log('Realtime message received, reloading conversations:', payload);
+            loadConversations();
+          }
+        )
+        .subscribe();
+  
+      // La fonction de nettoyage est retournée pour être appelée lors du démontage du composant
+      return () => {
+        console.log('🔌 Unsubscribing from marketplace messages channel.');
+        supabase.removeChannel(channel);
       };
-
-      setupRealtimeSubscription();
-    }, [])
-  ); // Le tableau vide assure que cela ne s'exécute qu'une fois au montage
+    }, []) // Le tableau vide assure que cela ne s'exécute qu'une fois au montage/démontage
+  );
 
   const handleConversationPress = async (conversation: Conversation) => {
     // Sauvegarder le compteur actuel avant de le mettre à zéro

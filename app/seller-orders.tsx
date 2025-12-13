@@ -3,26 +3,29 @@ import { View, Text, ScrollView, StyleSheet, TouchableOpacity, ActivityIndicator
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors, commonStyles } from '../styles/commonStyles';
 import Icon from '../components/Icon'; // Importation correcte
-import { supabase } from '../config'; // Import supabase directly
+import { supabase, ensureSupabaseInitialized, getMarketplaceImageUrl } from '../config'; // Import supabase directly et la nouvelle fonction
 import { router } from 'expo-router';
 import Toast from 'react-native-toast-message';
+import { useNotifications } from '../contexts/NotificationContext';
 
 interface SellerOrder {
   order_id: string;
   status: string;
   created_at: string;
-  items_total: number;
+  total_price: number;
   delivery_fee: number;
   grand_total: number;
   buyer_name: string;
   buyer_avatar_url?: string;
   items_summary: {
-    product_name: string;
+    product_name: string; // Le nom du produit
     image?: string;
+    quantity: number;
   }[];
 }
 
 export default function SellerOrders() {
+  const { unreadCount, fetchUnreadCount } = useNotifications(); // Utiliser le hook
   const [orders, setOrders] = useState<SellerOrder[]>([]);
   const [selectedOrder, setSelectedOrder] = useState<SellerOrder | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -41,6 +44,29 @@ export default function SellerOrders() {
 
   useEffect(() => {
     loadSellerOrders();
+
+    // Marquer les notifications comme lues et rafraîchir le compteur
+    const markNotificationsAsRead = async () => {
+      try {
+        const { data: { user } } = await supabase.auth.getUser();
+        if (!user) return;
+
+        const { error } = await supabase
+          .from('notifications')
+          .update({ read: true })
+          .eq('user_id', user.id)
+          .eq('read', false);
+
+        if (error) throw error;
+
+        // Rafraîchir le compteur global
+        fetchUnreadCount();
+      } catch (error) {
+        console.error("Erreur lors de la mise à jour des notifications:", error);
+      }
+    };
+
+    markNotificationsAsRead();
   }, []);
 
   // Debugging useEffect
@@ -62,13 +88,39 @@ export default function SellerOrders() {
 
       // Utilise la nouvelle vue 'seller_orders_view'
       const { data, error } = await supabase
-        .from('seller_orders_view')
-        .select('*')
-        .order('created_at', { ascending: false });
+        .from('orders') // --- CORRECTION: Interroger la table 'orders' directement pour plus de contrôle
+        .select(`
+          order_id:id,
+          created_at,
+          status,
+          total_price,
+          quantity,
+          delivery_fee,
+          buyer_profile:profiles!orders_buyer_id_fkey (full_name),
+          product:marketplace_products (name, image)
+        `);
 
       if (error) throw error;
 
-      setOrders(data as SellerOrder[]);
+      // Trier les commandes par date de création
+      data.sort((a: SellerOrder, b: SellerOrder) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+
+      // --- CORRECTION: Transformer les données pour correspondre à l'interface SellerOrder
+      const formattedOrders = data.map((o: any) => ({
+        ...o,
+        buyer_name: o.buyer_profile?.full_name || 'Client inconnu',
+        grand_total: (o.total_price || 0) + (o.delivery_fee || 0), // --- CORRECTION: Calculate grand_total
+        items_summary: o.product ? [{ // Crée un tableau d'un seul élément
+          product_name: o.product.name,
+          image: o.product.image,
+          quantity: o.quantity || 1,
+        }] : [],
+      }));
+
+      console.log('Formatted Orders:', JSON.stringify(formattedOrders, null, 2));
+
+
+      setOrders(formattedOrders as SellerOrder[] || []);
     } catch (error: any) {
       console.error('❌ Error loading seller orders:', error);
       Toast.show({ type: 'error', text1: 'Erreur', text2: 'Impossible de charger les commandes' });
@@ -121,6 +173,43 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
         
         console.log('✅ Commande confirmée avec succès:', data);
         return data;
+        
+    } catch (error) {
+        console.error('❌ Erreur critique lors de la confirmation:', error);
+        throw error;
+    }
+};
+
+const sendOrderConfirmationNotification = async (orderId: string) => {
+    try {
+        const { data: orderData, error: orderError } = await supabase
+            .from('orders')
+            .select('buyer_id')
+            .eq('id', orderId)
+            .single();
+
+        if (orderError || !orderData) throw new Error("Commande non trouvée pour la notification.");
+
+        // --- CORRECTION : Appeler une Edge Function pour envoyer une VRAIE notification push ---
+        // Cela garantit que la notification est reçue même si l'app est fermée.
+        const { error: functionError } = await supabase.functions.invoke('send-push-notification', {
+          body: {
+            user_id: orderData.buyer_id,
+            type: 'payment_due',
+            title: 'Facture en attente 💸',
+            message: `Votre commande #${orderId.slice(-6)} a été confirmée. Cliquez ici pour la payer.`,
+            data: { 
+                order_id: orderId, 
+                action: 'pay_order' 
+            }
+          }
+        });
+
+        if (functionError) {
+          console.error('❌ Erreur lors de l\'appel de la fonction Edge pour la notification push:', functionError);
+          // On ne bloque pas le flux pour une erreur de notif, mais on la logue.
+          // Dans un cas réel, on pourrait avoir un système de re-tentative.
+        }
         
     } catch (error) {
         console.error('❌ Erreur critique lors de la confirmation:', error);
@@ -207,12 +296,16 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
   const renderOrderCard = (order: SellerOrder) => (
     <TouchableOpacity key={order.order_id || Math.random()} style={styles.orderCard} onPress={() => setSelectedOrder(order)}>
       <View style={styles.orderHeader}>
-        {order.items_summary?.[0]?.image && (
-          <Image source={{ uri: order.items_summary[0].image }} style={styles.productImage} />
-        )}
+        {order.items_summary?.[0]?.image ? (
+          <Image
+            source={{ uri: getMarketplaceImageUrl(order.items_summary[0].image) }}
+            style={styles.productImage}
+            onError={(e) => console.error('Image loading error in order card:', e.nativeEvent.error, 'for URI:', getMarketplaceImageUrl(order.items_summary[0].image))}
+          />
+        ) : null}
         <View style={styles.orderInfo}>
-          <Text style={styles.orderId}>Commande #{order.order_id ? order.order_id.slice(-8) : 'N/A'}</Text>
-          <Text style={styles.buyerName}>{order.buyer_name || 'Client inconnu'}</Text>
+          <Text style={styles.orderId}>Commande #{order.order_id?.slice(-8) || 'N/A'}</Text>
+          <Text style={styles.buyerName}>{order.buyer_name}</Text>
           <Text style={styles.orderDate}>{new Date(order.created_at).toLocaleDateString('fr-FR')}</Text>
         </View>
         <View style={[styles.statusBadge, { backgroundColor: getStatusColor(order.status) + '20' }]}>
@@ -222,12 +315,12 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
   
       <View style={styles.orderDetails}>
         <View>
-          <Text style={styles.orderAmount}>{order.grand_total?.toLocaleString() || '0'} CFA</Text>
-          <Text style={styles.priceBreakdown}>Produits: {order.items_total?.toLocaleString()} + Livraison: {order.delivery_fee?.toLocaleString()}</Text>
+          <Text style={styles.orderAmount}>{order.grand_total?.toLocaleString() || '0'} CFA</Text><Text style={styles.priceBreakdown}>Produits: {order.total_price?.toLocaleString() || '0'} + Livraison: {order.delivery_fee?.toLocaleString() || '0'}</Text>
         </View>
-        {order.items_summary?.length > 0 && (
+        {/* --- CORRECTION : Utiliser un opérateur ternaire pour un rendu conditionnel plus sûr --- */}
+        {order.items_summary?.length > 0 ? (
             <Text style={styles.orderItems}>{order.items_summary.length} article{order.items_summary.length > 1 ? 's' : ''}</Text>
-        )}
+        ) : null}
       </View>
     </TouchableOpacity>
   );
@@ -247,21 +340,25 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
         <ScrollView>
           <View style={styles.detailSection}>
             <Text style={styles.sectionTitle}>Récapitulatif</Text>
-            <View style={styles.detailRow}><Text style={styles.detailLabel}>Client</Text><Text style={styles.detailValue}>{selectedOrder.buyer_name || 'Client inconnu'}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.detailLabel}>Date</Text><Text style={styles.detailValue}>{new Date(selectedOrder.created_at).toLocaleString('fr-FR')}</Text></View>
-            <View style={styles.detailRow}><Text style={styles.detailLabel}>Total produits</Text><Text style={styles.detailValue}>{selectedOrder.items_total?.toLocaleString() || '0'} CFA</Text></View>
+            <View style={styles.detailRow}><Text style={styles.detailLabel}>Client</Text><Text style={styles.detailValue}>{selectedOrder.buyer_name}</Text></View><View style={styles.detailRow}><Text style={styles.detailLabel}>Date</Text><Text style={styles.detailValue}>{new Date(selectedOrder.created_at).toLocaleString('fr-FR')}</Text></View><View style={styles.detailRow}><Text style={styles.detailLabel}>Total produits</Text><Text style={styles.detailValue}>{selectedOrder.total_price?.toLocaleString() || '0'} CFA</Text></View>
             <View style={styles.detailRow}><Text style={styles.detailLabel}>Frais de livraison</Text><Text style={styles.detailValue}>{selectedOrder.delivery_fee?.toLocaleString() || '0'} CFA</Text></View>
             <View style={[styles.detailRow, styles.totalRow]}><Text style={[styles.detailLabel, styles.totalLabel]}>Total Général</Text><Text style={[styles.detailValue, styles.totalValue]}>{selectedOrder.grand_total?.toLocaleString() || '0'} CFA</Text></View>
           </View>
 
           <View style={styles.detailSection}>
             <Text style={styles.sectionTitle}>Articles commandés</Text>
-            {selectedOrder.items_summary?.length > 0 ? (
-              selectedOrder.items_summary.map((item: any, index: number) => (
-                <View key={index} style={styles.itemRow}>
-                  {item.image && <Image source={{ uri: item.image}} style={styles.productImage} />}
+            {selectedOrder.items_summary && selectedOrder.items_summary.length > 0 ? (
+              selectedOrder.items_summary.map((item, index) => (
+                <View key={item.product_name + index} style={styles.itemRow}> {/* Added product_name to key for better uniqueness */}
+                  {/* --- CORRECTION : Utiliser un opérateur ternaire pour un rendu conditionnel plus sûr --- */}                  
+                  {item.image ? (<Image
+                    source={{ uri: getMarketplaceImageUrl(item.image) }}
+                    style={styles.productImage}
+                    onError={(e) => console.error('Image loading error in order detail:', e.nativeEvent.error, 'for URI:', getMarketplaceImageUrl(item.image))} />
+                  ) : null}
                   <View style={styles.itemInfo}>
                     <Text style={styles.itemName}>{item.product_name}</Text>
+                    <Text style={styles.itemQuantity}>Quantité : {item.quantity}</Text>
                   </View>
                 </View>
               ))
@@ -329,6 +426,9 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
             city: null, // Pass null for now, as it's not in the current state
             notes: null // Pass null for now, as it's not in the current state
         });
+
+        // Envoyer la notification à l'acheteur
+        await sendOrderConfirmationNotification(pickupInfo.orderToConfirm.order_id);
 
         Toast.show({ type: 'success', text1: 'Succès', text2: 'Commande confirmée avec succès!' });
         setIsConfirmModalVisible(false);
@@ -425,7 +525,15 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
   return (
     <SafeAreaView style={commonStyles.container}>
       <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}><Icon name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
+        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+          <Icon name="arrow-back" size={24} color={colors.text} />
+          {/* --- AJOUT : Affichage du badge de notification --- */}
+          {unreadCount > 0 && (
+            <View style={styles.badgeContainer}>
+              <Text style={styles.badgeText}>{unreadCount}</Text>
+            </View>
+          )}
+        </TouchableOpacity>
         <Text style={styles.headerTitle}>Mes Ventes</Text>
       </View>
 
@@ -452,7 +560,27 @@ const confirmOrderWithPickupInfo = async (orderId: string, pickupInfo: any) => {
 
 const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', padding: 20, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: colors.border },
-  backButton: { marginRight: 16 },
+  backButton: { 
+    marginRight: 16,
+    position: 'relative', // Permet de positionner le badge par-dessus
+  },
+  badgeContainer: {
+    position: 'absolute',
+    top: -5,
+    right: -10,
+    backgroundColor: colors.error,
+    borderRadius: 10,
+    minWidth: 20,
+    height: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 5,
+  },
+  badgeText: {
+    color: colors.white,
+    fontSize: 12,
+    fontWeight: 'bold',
+  },
   headerTitle: { fontSize: 24, fontWeight: '700', color: colors.text },
   scrollView: { flex: 1 },
   content: { padding: 20 },
