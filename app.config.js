@@ -4,14 +4,18 @@ export default {
   expo: {
     name: "AviprodApp",
     slug: "AviprodApp",
+    owner: "avipr",
     version: "1.1.11",
     orientation: "portrait", // Version 1.1.5
     icon: "./assets/images/icon-prod.png",
     scheme: "aviprodapp",
     userInterfaceStyle: "light",
-    assetBundlePatterns: [
-      "**/*"
-    ],
+    splash: {
+      image: "./assets/images/icon-prod.png",
+      resizeMode: "contain",
+      backgroundColor: "#1A535C"
+    },
+    assetBundlePatterns: ["**/*"],
     ios: {
       supportsTablet: true,
       bundleIdentifier: "com.aviprodapp.app",
@@ -86,7 +90,12 @@ export default {
       EXPO_PUBLIC_SUPABASE_URL: process.env.EXPO_PUBLIC_SUPABASE_URL,
       EXPO_PUBLIC_SUPABASE_ANON_KEY: process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY,
       eas: {
-        "projectId": "b9b498cc-aacd-4eef-819e-d891f77f87e7"
+        projectId: "b9b498cc-aacd-4eef-819e-d891f77f87e7",
+        build: {
+          experimental: {
+            ios: {}
+          }
+        }
       },
     },
     updates: {
