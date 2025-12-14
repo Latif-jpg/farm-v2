@@ -2201,3 +2201,4 @@ export default function MarketplaceScreen() {
       gap: 2,
     },
   });
+}
